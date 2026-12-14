@@ -222,11 +222,63 @@ export function apply(ctx) {
 
   let session = null; // { token, expiresAt, pubkey }, kept only while Buzz is open
   let signingIn = null;
+  // Set once Buzz refuses to sign the sign-in event. Every attempt after that
+  // would only leave another failed entry in the community's outbox, and Buzz
+  // stops all sending in that community once its outbox holds 256 entries.
+  let signInRefused = null;
 
   function signIn() {
+    if (signInRefused) return Promise.reject(new Error(signInRefused));
     if (!signingIn) signingIn = doSignIn().finally(() => (signingIn = null));
     return signingIn;
   }
+
+  const isSignInEntry = (item) =>
+    !!item &&
+    !!item.event &&
+    ((item.recovery && typeof item.recovery.key === "string" && item.recovery.key.startsWith(`${SIGNIN_D}:`)) ||
+      (item.event.kind === SIGNIN_KIND &&
+        Array.isArray(item.event.tags) &&
+        item.event.tags.some((tag) => tag[0] === "d" && tag[1] === SIGNIN_D)));
+
+  // Removes a sign-in entry from the outbox, whatever happened to it. The
+  // outbox is shared with the person's own messages; nothing of ours stays in it.
+  function dropSignIn(outbox, item) {
+    try {
+      Promise.resolve(outbox.dismiss(item.event.id, item.recovery)).catch(() => {});
+    } catch {
+      // Already gone from the outbox.
+    }
+  }
+
+  // Clears sign-in entries an earlier version left behind (failed, or never
+  // acknowledged), once the community's outbox is ready.
+  let swept = null;
+  async function sweepSignIns() {
+    for (let i = 0; i < 60; i++) {
+      const relay = ctx.relay.snapshot();
+      const outbox = relay.status === "ready" && relay.session && relay.session.outbox;
+      if (outbox) {
+        try {
+          if (outbox.ready) await outbox.ready();
+        } catch {
+          return;
+        }
+        if (swept === outbox) return;
+        swept = outbox;
+        let count = 0;
+        for (const item of outbox.snapshot()) {
+          if (!isSignInEntry(item) || item.delivery === "sending") continue;
+          dropSignIn(outbox, item);
+          count++;
+        }
+        if (count) console.warn(`[kybernesis] removed ${count} old sign-in entries from the outbox`);
+        return;
+      }
+      await sleep(5000);
+    }
+  }
+  sweepSignIns().catch(() => {});
 
   async function doSignIn() {
     const now = Math.floor(Date.now() / 1000);
@@ -247,24 +299,38 @@ export function apply(ctx) {
     if (issued.status !== 200 || !issued.json.challenge) throw new Error(`Sign-in isn't available right now (${issued.json.error || issued.status}).`);
     const challenge = issued.json.challenge;
 
-    // Sent with a recovery key, the outbox keeps the signed copy until we acknowledge it.
-    const id = outbox.send(
-      { kind: SIGNIN_KIND, content: challenge, tags: [["d", SIGNIN_D]] },
-      { key: `${SIGNIN_D}:${challenge}`, value: "1" },
-    );
+    // Sent with a recovery key, the outbox keeps the signed copy until we remove it.
+    const recovery = { key: `${SIGNIN_D}:${challenge}`, value: "1" };
+    const id = outbox.send({ kind: SIGNIN_KIND, content: challenge, tags: [["d", SIGNIN_D]] }, recovery);
     let signed;
     let last;
     for (let i = 0; i < 80 && !signed; i++) {
       last = outbox.snapshot().find((item) => item.event.id === id);
       if (last && last.signed) signed = last.signed;
+      else if (last && last.delivery === "failed") break;
       else await sleep(250);
     }
-    try {
-      Promise.resolve(outbox.acknowledge(id)).catch(() => {});
-    } catch {
-      // Already gone from the outbox.
+    if (signed) {
+      try {
+        Promise.resolve(outbox.acknowledge(id)).catch(() => {});
+      } catch {
+        // Already gone from the outbox.
+      }
+    } else {
+      // A failed entry would otherwise stay in the outbox for good and count
+      // against the person's own sending in this community.
+      dropSignIn(outbox, last || { event: { id }, recovery });
     }
-    if (!signed) throw new Error(`Buzz didn't sign the sign-in request${last && last.error ? `: ${last.error}` : ""}. Try again.`);
+    if (!signed) {
+      // Buzz checks the event before signing it. A refusal there is the same
+      // every time, so stop asking until Buzz restarts.
+      if (last && last.delivery === "failed" && last.refused) {
+        signInRefused = `This version of Buzz won't sign the Kybernesis sign-in (${last.error || "refused"}). Kybernesis needs an update to sign in again.`;
+        console.warn(`[kybernesis] sign-in refused by Buzz: ${last.error || "refused"}; not retrying until Buzz restarts`);
+        throw new Error(signInRefused);
+      }
+      throw new Error(`Buzz didn't sign the sign-in request${last && last.error ? `: ${last.error}` : ""}. Try again.`);
+    }
 
     const proof = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, pair.privateKey, new TextEncoder().encode(`${SIGNIN_D}|${signed.id}`));
     const event = {
